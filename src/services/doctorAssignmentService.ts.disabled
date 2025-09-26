@@ -1,0 +1,203 @@
+// import { Doctor, IDoctorDocument } from '../models/Doctor';
+// import { Booking, IBookingDocument } from '../models/Booking';
+import { MockDoctor as Doctor } from '../models/MockDoctor';
+import { MockBooking as Booking } from '../models/MockBooking';
+import { GoogleMapsService } from './googleMapsService';
+import { WhatsAppService } from './whatsappService';
+import { IDoctor, IBooking } from '../types';
+
+export class DoctorAssignmentService {
+  private googleMapsService: GoogleMapsService;
+  private whatsappService: WhatsAppService;
+  private maxDistanceKm: number;
+  private maxTravelTimeMinutes: number;
+  
+  constructor() {
+    this.googleMapsService = new GoogleMapsService();
+    this.whatsappService = new WhatsAppService();
+    this.maxDistanceKm = Number(process.env.DOCTOR_SEARCH_RADIUS_KM) || 30;
+    this.maxTravelTimeMinutes = Number(process.env.MAX_TRAVEL_TIME_MINUTES) || 30;
+  }
+  
+  /**
+   * Find and assign the best available doctor for a booking
+   */
+  async assignDoctor(bookingId: string): Promise<any | null> {
+    try {
+      // Get the booking
+      const booking = await Booking.findById(bookingId);
+      if (!booking) {
+        throw new Error('Booking not found');
+      }
+      
+      if (booking.status !== 'pending') {
+        throw new Error('Booking is not in pending status');
+      }
+      
+      // Find nearby available doctors
+      const nearbyDoctors = await this.findNearbyDoctors(
+        booking.latitude,
+        booking.longitude
+      );
+      
+      if (nearbyDoctors.length === 0) {
+        console.log('❌ No available doctors found within range');
+        await this.whatsappService.sendStatusUpdate(
+          booking.phone,
+          'No Doctors Available',
+          'Sorry, no doctors are available in your area at the moment. We will notify you when a doctor becomes available.'
+        );
+        return booking;
+      }
+      
+      // Select the best doctor (closest with shortest travel time)
+      const bestDoctor = nearbyDoctors[0];
+      
+      // Calculate estimated arrival time
+      const estimatedArrival = this.calculateEstimatedArrival(bestDoctor.travelTime);
+      
+      // Update booking with assigned doctor
+      booking.doctorId = bestDoctor.doctor.id;
+      booking.status = 'assigned';
+      booking.estimatedArrival = estimatedArrival;
+      booking.distance = bestDoctor.distance;
+      booking.travelTime = bestDoctor.travelTime;
+      await booking.save();
+      
+      // Mark doctor as unavailable
+      await Doctor.findOneAndUpdate(
+        { id: bestDoctor.doctor.id },
+        { availability: false }
+      );
+      
+      // Send notifications
+      await Promise.all([
+        this.whatsappService.sendBookingConfirmation(
+          booking.phone,
+          booking.patientName,
+          bestDoctor.doctor.name,
+          estimatedArrival,
+          bestDoctor.doctor.phone
+        ),
+        this.whatsappService.sendDoctorAssignment(
+          bestDoctor.doctor.phone || '',
+          bestDoctor.doctor.name,
+          booking.patientName,
+          booking.phone,
+          booking.address,
+          booking.symptoms,
+          `${bestDoctor.distance.toFixed(1)} km`
+        )
+      ]);
+      
+      console.log(`✅ Doctor ${bestDoctor.doctor.name} assigned to booking ${bookingId}`);
+      
+      // Populate doctor details
+      await booking.populate('doctor');
+      return booking;
+      
+    } catch (error) {
+      console.error('❌ Error assigning doctor:', error);
+      throw error;
+    }
+  }
+  
+  /**
+   * Find available doctors near patient location
+   */
+  private async findNearbyDoctors(
+    patientLat: number,
+    patientLng: number
+  ): Promise<Array<{
+    doctor: any;
+    distance: number;
+    travelTime: number;
+  }>> {
+    try {
+      // Get all available doctors
+      const availableDoctors = await Doctor.find({ availability: true });
+      
+      if (availableDoctors.length === 0) {
+        return [];
+      }
+      
+      // Calculate distance and travel time for each doctor
+      const doctorsWithDistance = await Promise.all(
+        availableDoctors.map(async (doctor) => {
+          const distanceResult = await this.googleMapsService.calculateDistance(
+            patientLat,
+            patientLng,
+            doctor.latitude,
+            doctor.longitude
+          );
+          
+          return {
+            doctor: doctor,
+            distance: distanceResult.distance,
+            travelTime: distanceResult.duration
+          };
+        })
+      );
+      
+      // Filter doctors within range and sort by travel time
+      const nearbyDoctors = doctorsWithDistance
+        .filter(item => 
+          item.distance <= this.maxDistanceKm && 
+          item.travelTime <= this.maxTravelTimeMinutes
+        )
+        .sort((a, b) => {
+          // Primary sort: travel time (ascending)
+          if (a.travelTime !== b.travelTime) {
+            return a.travelTime - b.travelTime;
+          }
+          // Secondary sort: rating (descending)
+          return (b.doctor.rating || 0) - (a.doctor.rating || 0);
+        });
+      
+      console.log(`📍 Found ${nearbyDoctors.length} doctors within ${this.maxDistanceKm}km`);
+      
+      return nearbyDoctors;
+    } catch (error) {
+      console.error('❌ Error finding nearby doctors:', error);
+      return [];
+    }
+  }
+  
+  /**
+   * Calculate estimated arrival time
+   */
+  private calculateEstimatedArrival(travelTimeMinutes: number): string {
+    const now = new Date();
+    const arrivalTime = new Date(now.getTime() + (travelTimeMinutes * 60 * 1000));
+    
+    return arrivalTime.toLocaleTimeString('en-US', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true
+    });
+  }
+  
+  /**
+   * Release doctor when booking is completed or cancelled
+   */
+  async releaseDoctorFromBooking(bookingId: string): Promise<boolean> {
+    try {
+      const booking = await Booking.findById(bookingId);
+      if (!booking || !booking.doctorId) {
+        return false;
+      }
+      
+      // Mark doctor as available again
+      await Doctor.findOneAndUpdate(
+        { id: booking.doctorId },
+        { availability: true }
+      );
+      
+      console.log(`✅ Doctor ${booking.doctorId} released from booking ${bookingId}`);
+      return true;
+    } catch (error) {
+      console.error('❌ Error releasing doctor:', error);
+      return false;
+    }
+  }
+}
